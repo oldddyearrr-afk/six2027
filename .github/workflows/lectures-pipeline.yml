@@ -1,0 +1,470 @@
+name: Lectures Pipeline (Archive, Split, Releases & Index)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "وضع التشغيل: auto أو from_raw_manifest"
+        required: false
+        default: "auto"
+      manifest_raw_url:
+        description: "رابط raw لملف manifest.json (لإعادة تجميع/فهرسة محاضرة محفوظة)"
+        required: false
+        default: ""
+      lecture_url:
+        description: "رابط محاضرة جديد (اختياري - يُحفظ في videos.json)"
+        required: false
+        default: ""
+      lecture_title:
+        description: "اسم المحاضرة (مثال: الفصل الأول - المحاضرة 1)"
+        required: false
+        default: ""
+      lecture_id:
+        description: "معرّف المحاضرة (اختياري - يُولَّد تلقائياً)"
+        required: false
+        default: ""
+      lecture_desc:
+        description: "وصف مختصر (اختياري)"
+        required: false
+        default: ""
+      segment_seconds:
+        description: "مدة كل جزء بالثواني (الافتراضي 600 = 10 دقائق)"
+        required: false
+        default: "600"
+      concurrency:
+        description: "عدد المحاضرات المتزامنة (الافتراضي 3)"
+        required: false
+        default: "3"
+      download_timeout_sec:
+        description: "المهلة الزمنية لتنزيل كل محاضرة بالثواني (الافتراضي 1800)"
+        required: false
+        default: "1800"
+      retries:
+        description: "عدد محاولات إعادة التنزيل عند الفشل (الافتراضي 3)"
+        required: false
+        default: "3"
+
+concurrency:
+  group: lectures-pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq python3 curl aria2 || sudo apt-get install -y -qq ffmpeg jq python3 curl
+
+      - name: Prepare folders and state
+        run: |
+          mkdir -p videos/parts work
+          test -f videos.json || echo "[]" > videos.json
+          test -f videos/index.json || echo "{}" > videos/index.json
+
+      - name: Add input lecture to videos.json
+        env:
+          INPUT_URL: ${{ inputs.lecture_url }}
+          INPUT_TITLE: ${{ inputs.lecture_title }}
+          INPUT_ID: ${{ inputs.lecture_id }}
+          INPUT_DESC: ${{ inputs.lecture_desc }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re
+
+          url = os.environ.get("INPUT_URL", "").strip()
+          if not url:
+              print("No manual lecture_url provided.")
+              raise SystemExit(0)
+
+          title = os.environ.get("INPUT_TITLE", "").strip()
+          desc = os.environ.get("INPUT_DESC", "").strip()
+          raw_id = os.environ.get("INPUT_ID", "").strip()
+
+          lec_id = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_id).strip("_") if raw_id else f"lec_{hashlib.sha256(url.encode()).hexdigest()[:8]}"
+          if not title:
+              title = lec_id
+
+          path = "videos.json"
+          try:
+              items = json.load(open(path, encoding="utf-8"))
+              if not isinstance(items, list):
+                  items = []
+          except Exception:
+              items = []
+
+          entry = {"id": lec_id, "title": title, "description": desc, "url": url}
+          replaced = False
+          for i, item in enumerate(items):
+              if isinstance(item, dict) and item.get("id") == lec_id:
+                  items[i] = entry
+                  replaced = True
+                  break
+          if not replaced:
+              items.append(entry)
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(items, f, ensure_ascii=False, indent=2)
+          print(f"Saved {lec_id} ({title}) to videos.json")
+          PY
+
+          if git status --porcelain videos.json | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add videos.json
+            git commit -m "Add lecture to videos.json"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+            git push
+          fi
+
+      - name: Load remote raw manifest if requested
+        env:
+          MODE: ${{ inputs.mode }}
+          RAW_MANIFEST_URL: ${{ inputs.manifest_raw_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" != "from_raw_manifest" ] && [ -z "$RAW_MANIFEST_URL" ]; then
+            echo "Skipping raw manifest mode."
+            exit 0
+          fi
+
+          test -n "$RAW_MANIFEST_URL"
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "$RAW_MANIFEST_URL" -o work/remote_manifest.json
+
+          mkdir -p work/raw_parts
+          jq -r '.parts[].download_url // empty' work/remote_manifest.json > work/raw_parts.list
+          test -s work/raw_parts.list
+
+          idx=0
+          : > work/concat.txt
+          while IFS= read -r part_url; do
+            out="work/raw_parts/part_$(printf '%03d' "$idx").mp4"
+            curl -fsSL -L --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "$part_url" -o "$out"
+            printf "file '%s'\n" "$(pwd)/$out" >> work/concat.txt
+            idx=$((idx + 1))
+          done < work/raw_parts.list
+
+          lec_id=$(jq -r '.id // "raw_merged"' work/remote_manifest.json)
+          lec_title=$(jq -r '.title // "محاضرة مدمجة"' work/remote_manifest.json)
+          lec_desc=$(jq -r '.description // "مجمّعة من raw manifest"' work/remote_manifest.json)
+          merged="work/${lec_id}_source.mp4"
+
+          ffmpeg -nostdin -y -hide_banner -loglevel error \
+            -f concat -safe 0 -i work/concat.txt -c copy -movflags +faststart "$merged"
+
+          jq -n \
+            --arg id "$lec_id" \
+            --arg title "$lec_title" \
+            --arg desc "$lec_desc" \
+            --arg url "file://$(pwd)/$merged" \
+            '[{id:$id,title:$title,description:$desc,url:$url}]' > work/queue.jsonl
+
+      - name: Process lectures (Download, Split, Releases & Manifests)
+        env:
+          MODE: ${{ inputs.mode }}
+          SEGMENT_SECONDS: ${{ inputs.segment_seconds }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          DOWNLOAD_TIMEOUT_SEC: ${{ inputs.download_timeout_sec }}
+          RETRIES: ${{ inputs.retries }}
+        run: |
+          set -euo pipefail
+          if [ ! -s work/queue.jsonl ]; then
+            jq -c '.[]' videos.json > work/queue.jsonl
+          fi
+
+          process_one() {
+            local item="$1"
+            local id title desc url hash prev_hash raw_file out_dir tag duration attempt ok
+
+            id=$(printf '%s' "$item" | jq -r '.id')
+            title=$(printf '%s' "$item" | jq -r '.title // ""')
+            desc=$(printf '%s' "$item" | jq -r '.description // ""')
+            url=$(printf '%s' "$item" | jq -r '.url')
+            hash=$(printf '%s' "$url" | sha256sum | awk '{print $1}')
+
+            prev_hash=$(jq -r --arg id "$id" '.[$id].url_hash // ""' videos/index.json)
+            out_dir="videos/parts/${id}"
+            raw_file="work/${id}_source.mp4"
+            tag="lecture-${id}"
+
+            record_failure() {
+              local reason="$1"
+              rm -f "$raw_file" "${out_dir}"/part_*.mp4
+              jq -n \
+                --arg id "$id" \
+                --arg title "$title" \
+                --arg desc "$desc" \
+                --arg hash "$hash" \
+                --arg tag "$tag" \
+                --arg error "$reason" \
+                '{id:$id,title:$title,description:$desc,url_hash:$hash,release_tag:$tag,status:"failed",error:$error}' \
+                > "work/${id}.meta.json"
+              echo "FAIL [$id]: $reason"
+              return 0
+            }
+
+            if [ -f "${out_dir}/manifest.json" ] && [ "$prev_hash" = "$hash" ] && [ "$MODE" != "from_raw_manifest" ]; then
+              echo "SKIP (unchanged): $id"
+              jq -n \
+                --arg id "$id" \
+                --arg title "$title" \
+                --arg desc "$desc" \
+                --arg hash "$hash" \
+                --arg tag "$tag" \
+                --argjson parts_count "$(jq '.parts_count // 0' "${out_dir}/manifest.json")" \
+                --argjson total_duration_sec "$(jq '.total_duration_sec // 0' "${out_dir}/manifest.json")" \
+                --argjson total_size_bytes "$(jq '.total_size_bytes // 0' "${out_dir}/manifest.json")" \
+                '{id:$id,title:$title,description:$desc,url_hash:$hash,release_tag:$tag,parts_count:$parts_count,total_duration_sec:$total_duration_sec,total_size_bytes:$total_size_bytes,status:"ready"}' \
+                > "work/${id}.meta.json"
+              return 0
+            fi
+
+            mkdir -p "$out_dir"
+            rm -f "${out_dir}"/part_*.mp4 "${out_dir}/manifest.json"
+
+            if [[ "$url" != file://* ]]; then
+              rm -f "$raw_file"
+              ok=0
+              for attempt in $(seq 1 "$RETRIES"); do
+                echo "DOWNLOAD [$id] attempt $attempt/$RETRIES: $title"
+                if timeout "$DOWNLOAD_TIMEOUT_SEC" ffmpeg -nostdin -y -hide_banner -loglevel error \
+                  -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+                  -i "$url" -c copy -bsf:a aac_adtstoasc -movflags +faststart "$raw_file"; then
+                  ok=1
+                  break
+                fi
+                sleep 3
+              done
+              if [ "$ok" -ne 1 ]; then
+                record_failure "download failed after $RETRIES attempts"
+                return 0
+              fi
+            fi
+
+            duration=$(ffprobe -v error -show_entries format=duration \
+              -of default=noprint_wrappers=1:nokey=1 "$raw_file" 2>/dev/null || echo "0")
+            if ! awk -v d="$duration" 'BEGIN { exit !((d + 0) > 0) }'; then
+              record_failure "invalid duration ($duration)"
+              return 0
+            fi
+
+            echo "SPLIT [$id] every ${SEGMENT_SECONDS}s"
+            if ! ffmpeg -nostdin -y -hide_banner -loglevel error \
+              -i "$raw_file" -c copy -map 0 \
+              -f segment -segment_time "$SEGMENT_SECONDS" -segment_format mp4 \
+              -reset_timestamps 1 "${out_dir}/part_%03d.mp4"; then
+              # محاولة احتياطية بإعادة ترميز خفيفة إذا فشلت timestamps النسخ المباشر
+              if ! ffmpeg -nostdin -y -hide_banner -loglevel error \
+                -i "$raw_file" -c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 128k \
+                -f segment -segment_time "$SEGMENT_SECONDS" -segment_format mp4 \
+                -reset_timestamps 1 "${out_dir}/part_%03d.mp4"; then
+                record_failure "split failed (copy and re-encode)"
+                return 0
+              fi
+            fi
+
+            rm -f "$raw_file"
+
+            if ! ls "${out_dir}"/part_*.mp4 >/dev/null 2>&1; then
+              record_failure "no parts generated"
+              return 0
+            fi
+
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --title "${title:-$id}" --notes "Parts for \`${id}\`" --latest=false || {
+                record_failure "failed to create release $tag"
+                return 0
+              }
+            else
+              existing_assets=$(gh release view "$tag" --json assets --jq '.assets[].name' || true)
+              if [ -n "$existing_assets" ]; then
+                while IFS= read -r asset; do
+                  [ -n "$asset" ] && gh release delete-asset "$tag" "$asset" --yes || true
+                done <<< "$existing_assets"
+              fi
+            fi
+
+            gh release upload "$tag" "${out_dir}"/part_*.mp4 --clobber || {
+              record_failure "failed to upload parts to $tag"
+              return 0
+            }
+
+            OUT_DIR="$out_dir" \
+            LECTURE_ID="$id" \
+            LECTURE_TITLE="$title" \
+            LECTURE_DESC="$desc" \
+            URL_HASH="$hash" \
+            RELEASE_TAG="$tag" \
+            REPO_NAME="${GITHUB_REPOSITORY}" \
+            python3 - <<'PY'
+            import glob, hashlib, json, os, subprocess
+
+            out_dir = os.environ["OUT_DIR"]
+            tag = os.environ["RELEASE_TAG"]
+            repo = os.environ["REPO_NAME"]
+
+            parts = []
+            total_size = 0
+            total_dur = 0.0
+
+            for idx, p in enumerate(sorted(glob.glob(os.path.join(out_dir, "part_*.mp4"))), start=1):
+                name = os.path.basename(p)
+                size = os.path.getsize(p)
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        h.update(chunk)
+                dur_str = subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=noprint_wrappers=1:nokey=1", p],
+                    text=True
+                ).strip()
+                dur = float(dur_str) if dur_str else 0.0
+                total_size += size
+                total_dur += dur
+
+                parts.append({
+                    "index": idx,
+                    "file": name,
+                    "size_bytes": size,
+                    "duration_sec": round(dur, 2),
+                    "sha256": h.hexdigest(),
+                    "download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}"
+                })
+
+            manifest = {
+                "id": os.environ["LECTURE_ID"],
+                "title": os.environ["LECTURE_TITLE"],
+                "description": os.environ["LECTURE_DESC"],
+                "url_hash": os.environ["URL_HASH"],
+                "release_tag": tag,
+                "parts_count": len(parts),
+                "total_duration_sec": round(total_dur, 2),
+                "total_size_bytes": total_size,
+                "parts": parts
+            }
+            with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+            PY
+
+            rm -f "${out_dir}"/part_*.mp4
+
+            jq -n \
+              --arg id "$id" \
+              --arg title "$title" \
+              --arg desc "$desc" \
+              --arg hash "$hash" \
+              --arg tag "$tag" \
+              --argjson parts_count "$(jq '.parts_count' "${out_dir}/manifest.json")" \
+              --argjson total_duration_sec "$(jq '.total_duration_sec' "${out_dir}/manifest.json")" \
+              --argjson total_size_bytes "$(jq '.total_size_bytes' "${out_dir}/manifest.json")" \
+              '{id:$id,title:$title,description:$desc,url_hash:$hash,release_tag:$tag,parts_count:$parts_count,total_duration_sec:$total_duration_sec,total_size_bytes:$total_size_bytes,status:"ready"}' \
+              > "work/${id}.meta.json"
+
+            echo "DONE [$id]: $title"
+          }
+
+          export -f process_one
+          xargs -P "${CONCURRENCY}" -I{} bash -c 'process_one "$1"' _ {} < work/queue.jsonl
+
+      - name: Build unified catalog and index
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          index_path = "videos/index.json"
+          data = json.load(open(index_path, encoding="utf-8")) if os.path.exists(index_path) else {}
+
+          for meta_file in sorted(glob.glob("work/*.meta.json")):
+              meta = json.load(open(meta_file, encoding="utf-8"))
+              mid = meta["id"]
+              prev = data.get(mid, {})
+              if meta.get("status") != "ready" and prev.get("status") == "ready":
+                  prev["last_error"] = meta.get("error", "")
+                  data[mid] = prev
+              else:
+                  data[mid] = meta
+
+          with open(index_path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+
+          catalog = []
+          lines = ["# فهرس المحاضرات الكامل", ""]
+
+          # ترتيب حسب العنوان ثم المعرّف لسهولة التصفح
+          ordered = sorted(data.items(), key=lambda kv: (kv[1].get("title", kv[0]), kv[0]))
+          for idx, (mid, item) in enumerate(ordered, start=1):
+              manifest_path = os.path.join("videos", "parts", mid, "manifest.json")
+              manifest = json.load(open(manifest_path, encoding="utf-8")) if os.path.exists(manifest_path) else {}
+              raw_manifest_url = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{os.environ['GITHUB_REF_NAME']}/videos/parts/{mid}/manifest.json"
+
+              entry = {
+                  "order": idx,
+                  "id": mid,
+                  "title": item.get("title", mid),
+                  "description": item.get("description", ""),
+                  "status": item.get("status", "unknown"),
+                  "release_tag": item.get("release_tag", ""),
+                  "manifest_raw_url": raw_manifest_url,
+                  "parts_count": manifest.get("parts_count", item.get("parts_count", 0)),
+                  "total_duration_sec": manifest.get("total_duration_sec", item.get("total_duration_sec", 0)),
+                  "total_size_bytes": manifest.get("total_size_bytes", item.get("total_size_bytes", 0)),
+                  "parts": manifest.get("parts", [])
+              }
+              catalog.append(entry)
+
+              lines.append(f"## {idx}. {entry['title']} (`{mid}`)")
+              lines.append(f"- **الحالة:** `{entry['status']}`")
+              if item.get("error"):
+                  lines.append(f"- **سبب الفشل:** `{item['error']}`")
+              if entry["description"]:
+                  lines.append(f"- **الوصف:** {entry['description']}")
+              lines.append(f"- **رابط raw للمانيفست:** `{raw_manifest_url}`")
+              lines.append(f"- **عدد الأجزاء:** {entry['parts_count']}")
+              for p in entry["parts"]:
+                  mb = p["size_bytes"] / (1024 * 1024)
+                  lines.append(f"  - جزء {p['index']}: [{p['file']} ({mb:.1f} MB)]({p['download_url']})")
+              lines.append("")
+
+          with open("videos/catalog.json", "w", encoding="utf-8") as f:
+              json.dump(catalog, f, ensure_ascii=False, indent=2)
+
+          with open("videos/index.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+          PY
+
+      - name: Commit and push index & catalog
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add videos/
+          if git diff --cached --quiet; then
+            echo "لا توجد تغييرات جديدة."
+          else
+            git commit -m "Update lectures catalog and manifests"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+            git push
+          fi
